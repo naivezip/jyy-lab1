@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -260,3 +261,33 @@ def test_read_tool_is_dispatched(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert starts[0].name == "read"
     assert ends[0].is_error is False
     assert ends[0].content.startswith("lines 1-2 of 2")
+
+
+@pytest.mark.skipif(shutil.which("pwsh") is None, reason="pwsh executable is not installed")
+def test_pwsh_tool_is_dispatched(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = {"count": 0}
+
+    def fake_stream(_config: Config, _history: list[dict[str, Any]]) -> Iterator[StepEnd]:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            yield step(
+                assistant_tool_call("pwsh", {"command": "Write-Output 'hello pwsh'"}, "call_pwsh")
+            )
+        else:
+            yield step({"role": "assistant", "content": "pwsh done", "reasoning_content": ""})
+
+    monkeypatch.setattr(agent_module, "stream_step", fake_stream)
+    agent = Agent(Config(api_key="test", max_steps=3), str(tmp_path))
+    history: list[dict[str, Any]] = [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": "run pwsh"},
+    ]
+
+    events = list(agent.run(history))
+
+    starts = [event for event in events if isinstance(event, ToolStart)]
+    ends = [event for event in events if isinstance(event, ToolEnd)]
+    assert starts[0].name == "pwsh"
+    assert ends[0].call_id == "call_pwsh"
+    assert ends[0].is_error is False
+    assert "hello pwsh" in ends[0].content

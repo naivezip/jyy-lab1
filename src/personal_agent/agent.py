@@ -16,7 +16,7 @@ from .llm import (
     TextDelta,
     stream_step,
 )
-from .tools import BashTool, EditTool, ReadTool, WriteTool
+from .tools import BashTool, EditTool, PwshTool, ReadTool, WriteTool
 
 
 @dataclass(frozen=True)
@@ -44,6 +44,7 @@ class Agent:
         self._config = config
         self._tools = {
             "bash": BashTool(cwd),
+            "pwsh": PwshTool(cwd),
             "read": ReadTool(cwd),
             "write": WriteTool(cwd),
             "edit": EditTool(cwd),

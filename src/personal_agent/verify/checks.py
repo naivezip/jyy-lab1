@@ -390,7 +390,7 @@ class VerificationSession:
         self.expect_equal("model", request.get("model"), "deepseek-flash")
         self.expect_equal("stream", request.get("stream"), True)
         self.expect_equal("stream_options", request.get("stream_options"), {"include_usage": True})
-        self.expect_equal("tool names", tool_names, ["bash", "read", "write", "edit"])
+        self.expect_equal("tool names", tool_names, ["bash", "pwsh", "read", "write", "edit"])
         self.expect_equal(
             "first message role", messages[0].get("role") if messages else None, "system"
         )

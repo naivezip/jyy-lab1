@@ -55,6 +55,9 @@ class Renderer:
         if event.name == "bash":
             command = event.arguments.get("command", "")
             self._dim(f"$ {command}\n")
+        elif event.name == "pwsh":
+            command = event.arguments.get("command", "")
+            self._dim(f"PS> {command}\n")
         else:
             path = event.arguments.get("path", "")
             self._dim(f"{event.name} {path}\n")
