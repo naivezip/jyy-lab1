@@ -4,105 +4,90 @@ from __future__ import annotations
 
 import argparse
 import sys
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any
 
 from . import __version__
 from .agent import Agent, ToolEnd, ToolStart
 from .config import Config, ConfigError, load_config
 from .llm import LLMError, Notice, ReasoningDelta, StepEnd, TextDelta, Usage
 from .prompt import build_system_prompt
+from .ui import (
+    Renderer,
+    SessionStats,
+    Theme,
+    enable_windows_ansi,
+    format_banner,
+    format_help,
+    format_prompt,
+    format_status,
+    supports_color,
+    supports_unicode,
+)
 
-HELP = """\
-Commands:
-  /help  show this help
-  /new   clear the conversation
-  /exit  leave (Ctrl-D also works)
-"""
+SLASH_COMMANDS = (
+    "/help",
+    "/new",
+    "/status",
+    "/model",
+    "/reasoning",
+    "/clear",
+    "/exit",
+    "/quit",
+)
+
+HELP = format_help(Theme(color=False, unicode_ok=False))
 
 
-class Renderer:
-    """Write streamed events to the terminal."""
+@dataclass
+class ReplState:
+    """Mutable state owned by an interactive REPL loop."""
 
-    def __init__(self, stream: TextIO | None = None) -> None:
-        self._stream = stream or sys.stdout
-        self._color = self._stream.isatty()
-        self._reasoning = False
-        self._line_open = False
+    agent: Agent
+    config: Config
+    cwd: str
+    history: list[dict[str, Any]]
+    renderer: Renderer
+    stats: SessionStats
 
-    def text(self, text: str) -> None:
-        if self._reasoning:
-            self._close_reasoning()
-        self._write(text)
-        self._line_open = not text.endswith("\n")
 
-    def reasoning(self, text: str) -> None:
-        if not self._reasoning:
-            if self._line_open:
-                self._write("\n")
-            if self._color:
-                self._write("\x1b[2m")
-            self._reasoning = True
-        self._write(text)
-        self._line_open = not text.endswith("\n")
+def _configure_readline() -> bool:
+    """Enable slash-command tab completion when readline is available on a TTY."""
+    if not sys.stdin.isatty():
+        return False
+    try:
+        import readline
+    except ImportError:
+        return False
 
-    def notice(self, text: str) -> None:
-        self._end_line()
-        self._dim(f"[{text}]\n")
+    def complete(text: str, state: int) -> str | None:
+        if not text.startswith("/"):
+            return None
+        matches = [cmd for cmd in SLASH_COMMANDS if cmd.startswith(text)]
+        return matches[state] if state < len(matches) else None
 
-    def tool_start(self, event: ToolStart) -> None:
-        self._end_line()
-        if event.name == "bash":
-            command = event.arguments.get("command", "")
-            self._dim(f"$ {command}\n")
-        elif event.name == "pwsh":
-            command = event.arguments.get("command", "")
-            self._dim(f"PS> {command}\n")
-        else:
-            path = event.arguments.get("path", "")
-            self._dim(f"{event.name} {path}\n")
+    try:
+        readline.set_completer(complete)
+        readline.set_completer_delims(" \t\n")
+        readline.parse_and_bind("tab: complete")
+    except Exception:  # noqa: BLE001 - readline configuration is best-effort
+        return False
+    return True
 
-    def tool_end(self, event: ToolEnd) -> None:
-        first_line = event.content.splitlines()[0] if event.content else "no output"
-        prefix = f"{event.name}: "
-        if first_line.startswith(prefix):
-            first_line = first_line[len(prefix) :]
-        self._dim(f"[{event.name}: {first_line}]\n")
 
-    def step_end(self, _event: StepEnd) -> None:
-        self._end_line()
+def _stderr_theme() -> Theme:
+    return Theme(supports_color(sys.stderr), supports_unicode(sys.stderr))
 
-    def usage(self, usage: Usage) -> None:
-        self._end_line()
-        self._dim(f"[tokens] input={usage.input_tokens} output={usage.output_tokens}\n")
 
-    def end_turn(self) -> None:
-        self._end_line()
+def _print_error(message: str) -> None:
+    theme = _stderr_theme()
+    print(f"{theme.bold_red('error:')} {message}", file=sys.stderr)
 
-    def _close_reasoning(self) -> None:
-        if self._color:
-            self._write("\x1b[0m")
-        if self._line_open:
-            self._write("\n")
-        self._reasoning = False
-        self._line_open = False
 
-    def _end_line(self) -> None:
-        if self._reasoning:
-            self._close_reasoning()
-        elif self._line_open:
-            self._write("\n")
-            self._line_open = False
-
-    def _dim(self, text: str) -> None:
-        if self._color:
-            self._write(f"\x1b[2m{text}\x1b[0m")
-        else:
-            self._write(text)
-
-    def _write(self, text: str) -> None:
-        self._stream.write(text)
-        self._stream.flush()
+def _print_interrupted() -> None:
+    theme = _stderr_theme()
+    print(f"\n{theme.yellow('[interrupted]')}", file=sys.stderr)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -134,11 +119,14 @@ def run_turn(
     history: list[dict[str, Any]],
     text: str,
     renderer: Renderer,
+    *,
+    stats: SessionStats | None = None,
 ) -> bool:
     """Run one user turn. Return False when the turn failed."""
     start = len(history)
     history.append({"role": "user", "content": text})
     usage = Usage()
+    renderer.start_turn()
 
     try:
         for event in agent.run(history):
@@ -158,40 +146,112 @@ def run_turn(
     except LLMError as exc:
         renderer.end_turn()
         del history[start:]
-        print(f"error: {exc}", file=sys.stderr)
+        _print_error(str(exc))
         return False
     except KeyboardInterrupt:
         renderer.end_turn()
         del history[start:]
-        print("\n[interrupted]", file=sys.stderr)
+        _print_interrupted()
         return False
 
     renderer.usage(usage)
+    if stats is not None:
+        stats.record(usage)
     return True
 
 
-def handle_command(line: str, history: list[dict[str, Any]]) -> bool:
-    command, _, _argument = line.partition(" ")
+def handle_command(line: str, state: ReplState) -> bool:
+    """Execute one REPL slash command. Return False to exit the REPL."""
+    command, _, argument = line.partition(" ")
+    arg = argument.strip()
+    theme = state.renderer.theme
+
     if command == "/help":
-        print(HELP)
+        print(format_help(theme))
     elif command == "/new":
-        del history[1:]
-        print("New conversation.")
-    elif command == "/exit":
+        del state.history[1:]
+        state.stats.reset()
+        print(theme.green("New conversation."))
+    elif command == "/status":
+        print(
+            format_status(
+                state.config,
+                state.cwd,
+                len(state.history),
+                state.stats,
+                state.renderer.show_reasoning,
+                theme,
+            )
+        )
+    elif command == "/model":
+        if not arg:
+            print(f"Current model: {theme.bold(state.config.model)}")
+        else:
+            state.config = replace(state.config, model=arg)
+            state.agent = Agent(state.config, state.cwd)
+            print(f"Switched model to {theme.bold(arg)}.")
+    elif command == "/reasoning":
+        if not arg:
+            state.renderer.show_reasoning = not state.renderer.show_reasoning
+        elif arg.lower() in {"on", "true", "1", "show"}:
+            state.renderer.show_reasoning = True
+        elif arg.lower() in {"off", "false", "0", "hide"}:
+            state.renderer.show_reasoning = False
+        else:
+            print(theme.yellow("Usage: /reasoning [on|off]"))
+            return True
+        label = theme.green("on") if state.renderer.show_reasoning else theme.yellow("off")
+        print(f"Reasoning display: {label}.")
+    elif command == "/clear":
+        if theme.color:
+            sys.stdout.write("\x1b[2J\x1b[H")
+            sys.stdout.flush()
+        print(format_banner(state.config, state.cwd, theme))
+    elif command in {"/exit", "/quit"}:
         return False
     else:
-        print(f"Unknown command: {command}. Try /help.")
+        print(theme.yellow(f"Unknown command: {command}. Try /help."))
     return True
+
+
+def _read_user_input(theme: Theme, *, readline_active: bool) -> str | None:
+    """Read a prompt line, supporting trailing backslash continuation."""
+    first = input(format_prompt(theme, readline_active=readline_active))
+    if not first.endswith("\\"):
+        return first
+
+    lines = [first[:-1]]
+    cont_prompt = format_prompt(theme, continuation=True, readline_active=readline_active)
+    while True:
+        try:
+            nxt = input(cont_prompt)
+        except EOFError:
+            break
+        if nxt.endswith("\\"):
+            lines.append(nxt[:-1])
+        else:
+            lines.append(nxt)
+            break
+    return "\n".join(lines)
 
 
 def run_repl(agent: Agent, history: list[dict[str, Any]], config: Config) -> int:
     renderer = Renderer()
-    print(f"pa {__version__} | {config.model} | {Path.cwd()}")
-    print("Type /help for commands.")
+    cwd = str(Path.cwd())
+    state = ReplState(
+        agent=agent,
+        config=config,
+        cwd=cwd,
+        history=history,
+        renderer=renderer,
+        stats=SessionStats(),
+    )
+    readline_active = _configure_readline()
+    print(format_banner(state.config, state.cwd, renderer.theme))
 
     while True:
         try:
-            line = input("\n> ")
+            raw = _read_user_input(renderer.theme, readline_active=readline_active)
         except EOFError:
             print()
             return 0
@@ -199,28 +259,32 @@ def run_repl(agent: Agent, history: list[dict[str, Any]], config: Config) -> int
             print()
             continue
 
-        line = line.strip()
+        if raw is None:
+            return 0
+        line = raw.strip()
         if not line:
             continue
-        if line.startswith("/"):
-            if not handle_command(line, history):
+        if line.startswith("/") and "\n" not in line:
+            if not handle_command(line, state):
                 return 0
             continue
 
         try:
-            run_turn(agent, history, line, renderer)
+            run_turn(state.agent, state.history, line, state.renderer, stats=state.stats)
         except KeyboardInterrupt:
-            print("\n[interrupted]", file=sys.stderr)
+            _print_interrupted()
 
 
 def main(argv: list[str] | None = None) -> int:
+    enable_windows_ansi()
     parser = build_parser()
     args = parser.parse_args(argv)
 
     try:
         config = load_config(args.model)
     except ConfigError as exc:
-        print(f"config error: {exc}", file=sys.stderr)
+        theme = _stderr_theme()
+        print(f"{theme.bold_red('config error:')} {exc}", file=sys.stderr)
         return 2
 
     cwd = str(Path.cwd())
@@ -230,6 +294,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.prompt is not None:
         return 0 if run_turn(agent, history, args.prompt, Renderer()) else 1
     return run_repl(agent, history, config)
+
+
+__all__ = [
+    "HELP",
+    "Renderer",
+    "ReplState",
+    "build_parser",
+    "handle_command",
+    "main",
+    "run_repl",
+    "run_turn",
+]
 
 
 if __name__ == "__main__":

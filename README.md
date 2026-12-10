@@ -49,6 +49,10 @@ Inside the REPL:
 | --- | --- |
 | `/help` | list commands |
 | `/new` | clear the conversation |
+| `/status` | show model, workspace, and cumulative token usage |
+| `/model [NAME]` | show or switch the active model |
+| `/reasoning [on\|off]` | toggle reasoning display |
+| `/clear` | clear the screen and reprint the banner |
 | `/exit` | leave (Ctrl-D also works) |
 
 Every answer ends with the token usage of that turn.

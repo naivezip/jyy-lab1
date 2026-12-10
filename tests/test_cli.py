@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import os
-import pty
 import select
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+import pytest
+
+try:
+    import pty
+except ImportError:  # pragma: no cover - Windows has no POSIX pty
+    pty = None  # type: ignore[assignment]
 
 from personal_agent.verify.fake_server import DONE, FakeSSEServer, chunk
 
@@ -115,7 +121,9 @@ def test_one_shot_streams_and_prints_usage() -> None:
     assert requests[0]["messages"][1] == {"role": "user", "content": "hi"}
 
 
+@pytest.mark.skipif(pty is None, reason="POSIX pty is not available on this platform")
 def test_repl_streams_a_turn_and_handles_commands() -> None:
+    assert pty is not None
     with FakeSSEServer([text_script("Hello REPL")]) as server:
         master, slave = pty.openpty()
         process = subprocess.Popen(
