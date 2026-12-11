@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from dataclasses import dataclass
 from typing import Any
@@ -37,6 +38,12 @@ BASH_TOOL_SPEC: dict[str, Any] = {
 }
 
 
+def _bash_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env.pop("PA_API_KEY", None)
+    return env
+
+
 def truncate(text: str, limit: int = MAX_TOOL_OUTPUT) -> str:
     if len(text) <= limit:
         return text
@@ -64,6 +71,7 @@ class BashTool:
             completed = subprocess.run(
                 ["bash", "-lc", command],
                 cwd=self.cwd,
+                env=_bash_env(),
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
