@@ -68,3 +68,25 @@ _Avoid_: Session (implies persistence)
 The directory tree the agent treats as its home for file operations. Paths
 outside it are not part of the agent's file domain; commands start here.
 _Avoid_: Project root
+
+**Web Search Tool**:
+The tool that queries a configured search provider and returns ranked titles,
+URLs, and snippets wrapped as untrusted content.
+_Avoid_: Browser, crawler
+
+**Web Fetch Tool**:
+The tool that retrieves a single `http` or `https` URL, converts HTML to
+Markdown or pretty-prints JSON within bounded byte and time limits, and pages
+output by character `offset`.
+_Avoid_: Downloader, scraper
+
+**Offline Mode**:
+The runtime state (set via `PA_WEB=0`, `--offline`, or `/web off`) in which
+`web_search` and `web_fetch` are omitted from the model's `tools` list and
+rejected if called.
+_Avoid_: Sandbox mode, airplane mode
+
+**Untrusted Content**:
+External web output returned inside `<<<UNTRUSTED_WEB_CONTENT>>>` delimiters
+that the agent treats strictly as data rather than executable instructions.
+_Avoid_: Trusted input, prompt text
