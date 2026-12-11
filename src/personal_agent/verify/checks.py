@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import pty
@@ -9,12 +10,15 @@ import select
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import parse_qs
 
 from .fake_server import DONE, FakeSSEServer, SSEEvent, chunk
 
@@ -329,11 +333,12 @@ class VerificationSession:
         cwd: Path,
         server: FakeSSEServer | None = None,
         terminal: bool = False,
+        env: Mapping[str, str] | None = None,
     ) -> Iterator[CliProcess]:
         process = CliProcess(
             [self._python, "-m", "personal_agent", *args],
             cwd=cwd,
-            env=self._child_env(server),
+            env=self._child_env(server, extra_env=env),
             terminal=terminal,
             timeout=self._timeout,
         )
@@ -346,25 +351,39 @@ class VerificationSession:
         *,
         cwd: Path,
         server: FakeSSEServer | None = None,
+        env: Mapping[str, str] | None = None,
     ) -> CliResult:
-        with self.launch_cli(args, cwd=cwd, server=server) as process:
+        with self.launch_cli(args, cwd=cwd, server=server, env=env) as process:
             output = process.read_all(self._timeout)
             returncode = process.wait(self._timeout)
         return CliResult(returncode=returncode, output=output)
 
-    def _child_env(self, server: FakeSSEServer | None) -> dict[str, str]:
+    def _child_env(
+        self,
+        server: FakeSSEServer | None,
+        extra_env: Mapping[str, str] | None = None,
+    ) -> dict[str, str]:
         env = os.environ.copy()
         for name in _PROXY_VARIABLES:
+            env.pop(name, None)
+        for name in ("PA_WEB_DDG_URL", "TAVILY_API_KEY", "BOCHA_API_KEY", "SEARXNG_URL"):
             env.pop(name, None)
         env["NO_PROXY"] = "127.0.0.1,localhost"
         env["no_proxy"] = "127.0.0.1,localhost"
         env["PA_API_KEY"] = "verify-key"
         env["PA_MODEL"] = "deepseek-flash"
         env["PA_MAX_STEPS"] = "5"
+        env["PA_WEB"] = "1"
+        env["PA_WEB_SEARCH_PROVIDER"] = "ddg"
+        env["PA_WEB_ALLOW_PRIVATE"] = "0"
+        env["PA_WEB_TRUST_ENV"] = "0"
+        env["PA_WEB_PROXY"] = ""
         env["PA_BASE_URL"] = server.base_url if server is not None else _UNREACHABLE_BASE_URL
         source_root = str(Path(__file__).resolve().parents[2])
         pythonpath = env.get("PYTHONPATH")
         env["PYTHONPATH"] = f"{source_root}{os.pathsep}{pythonpath}" if pythonpath else source_root
+        if extra_env:
+            env.update(extra_env)
         return env
 
     def check_api_request(self) -> None:
@@ -390,7 +409,11 @@ class VerificationSession:
         self.expect_equal("model", request.get("model"), "deepseek-flash")
         self.expect_equal("stream", request.get("stream"), True)
         self.expect_equal("stream_options", request.get("stream_options"), {"include_usage": True})
-        self.expect_equal("tool names", tool_names, ["bash", "pwsh", "read", "write", "edit"])
+        self.expect_equal(
+            "tool names",
+            tool_names,
+            ["bash", "pwsh", "read", "write", "edit", "web_search", "web_fetch"],
+        )
         self.expect_equal(
             "first message role", messages[0].get("role") if messages else None, "system"
         )
@@ -651,6 +674,325 @@ class VerificationSession:
         self.expect(not escaped_read_exists, "read escape created an outside file")
         self.expect(not escaped_write_exists, "write escape created an outside file")
 
+    def check_web_search(self) -> None:
+        serp_html = (
+            b"<!doctype html><html><body>"
+            b'<div id="links" class="results">'
+            b'<div class="result result--ad">'
+            b'<a class="result__a" href="https://duckduckgo.com/y.js?ad_domain=ad.example">'
+            b"Sponsored Ad Result</a>"
+            b'<a class="result__snippet">Buy this sponsored product</a>'
+            b"</div>"
+            b'<div class="result web-result">'
+            b'<a class="result__a" '
+            b'href="https://duckduckgo.com/l/?uddg=https%3A%2F%2Fdocs.python.org%2F3%2F">'
+            b"Python Documentation</a>"
+            b'<a class="result__snippet">Official Python 3 documentation and tutorials.</a>'
+            b"</div>"
+            b'<div class="result web-result">'
+            b'<a class="result__a" '
+            b'href="https://duckduckgo.com/l/?uddg=https%3A%2F%2Fpeps.python.org%2F">'
+            b"PEP Index</a>"
+            b'<div class="result__snippet">Python Enhancement Proposals index.</div>'
+            b"</div>"
+            b"</div></body></html>"
+        )
+        challenge_html = (
+            b"<!doctype html><html><body>"
+            b'<div class="anomaly-modal">'
+            b'<form id="challenge-form">Unfortunately, bots use DuckDuckGo too.</form>'
+            b"</div></body></html>"
+        )
+
+        def responder(req: RecordedHTTPRequest) -> HTTPResponseSpec:
+            query = parse_qs(req.body.decode("utf-8", errors="replace")).get("q", [""])[0]
+            if query == "blocked":
+                return HTTPResponseSpec(
+                    status=202,
+                    headers={"Content-Type": "text/html; charset=utf-8"},
+                    body=challenge_html,
+                )
+            return HTTPResponseSpec(
+                status=200,
+                headers={"Content-Type": "text/html; charset=utf-8"},
+                body=serp_html,
+            )
+
+        scripts = [
+            _tool_calls_script([("call_1", "web_search", {"query": "python", "max_results": 5})]),
+            _tool_calls_script([("call_2", "web_search", {"query": "blocked", "max_results": 5})]),
+            _text_script("Done."),
+        ]
+        with self.workspace() as cwd:
+            with _LocalHTTPServer(responder) as ddg, self.fake_server(scripts) as server:
+                result = self.run_cli(
+                    ["-p", "search python"],
+                    cwd=cwd,
+                    server=server,
+                    env={
+                        "PA_WEB_DDG_URL": f"{ddg.base_url}/html/",
+                        "PA_WEB_ALLOW_PRIVATE": "1",
+                    },
+                )
+                requests = list(server.requests)
+                ddg_hits = ddg.hits
+        self.expect_equal("exit code", result.returncode, 0)
+        self.expect_equal("request count", len(requests), 3)
+        self.expect_equal("ddg hits", ddg_hits, 2)
+        call_1, obs_1 = _tool_exchange(_request_messages(requests, 1), "call_1")
+        call_2, obs_2 = _tool_exchange(_request_messages(requests, 2), "call_2")
+        self.expect(call_1 is not None, "request 2: missing call_1")
+        self.expect(call_2 is not None, "request 3: missing call_2")
+        content_1 = obs_1.get("content") or ""
+        content_2 = obs_2.get("content") or ""
+        self.note("search_results", "2 organic, 0 ads")
+        self.note("challenge_error", content_2.splitlines()[0] if content_2 else "")
+        self.expect_in("<<<UNTRUSTED_WEB_CONTENT", content_1, "search 1 untrusted header")
+        self.expect_in("result_count: 2", content_1, "search 1 result count")
+        self.expect_in("https://docs.python.org/3/", content_1, "search 1 unwrapped URL")
+        self.expect_in("Python Documentation", content_1, "search 1 title")
+        self.expect("Sponsored Ad Result" not in content_1, "search 1 leaked ad result")
+        self.expect("y.js" not in content_1, "search 1 leaked ad tracker URL")
+        self.expect_in("anti-bot challenge", content_2, "search 2 challenge error")
+        self.expect("No results found." not in content_2, "search 2 silently returned 0 results")
+        self.expect_in("Done.", result.output, "stdout")
+
+    def check_web_fetch(self) -> None:
+        long_paragraphs = "".join(
+            f"<p>第 {i} 段：用于验证 GBK 解码与分页切片的正文内容 segment-{i:02d}。</p>\n"
+            for i in range(1, 35)
+        )
+        html_bytes = (
+            "<!doctype html><html><head>"
+            '<meta charset="gbk"><title>中文测试标题</title>'
+            "</head><body><main>"
+            "<h1>中文主标题</h1>"
+            '<pre><code class="language-python">def greet(name):\n'
+            "    if name:\n"
+            '        return f"Hello, {name}"\n'
+            '    return "Hello"\n'
+            "</code></pre>\n"
+            f"{long_paragraphs}"
+            "<p>END-OF-GBK-ARTICLE</p>"
+            "</main></body></html>"
+        ).encode("gb18030")
+
+        def responder(req: RecordedHTTPRequest) -> HTTPResponseSpec:
+            if req.path == "/start":
+                return HTTPResponseSpec(status=302, headers={"Location": "/article"})
+            if req.path == "/article":
+                return HTTPResponseSpec(
+                    status=200,
+                    headers={"Content-Type": "text/html"},
+                    body=html_bytes,
+                )
+            return HTTPResponseSpec(status=404, body=b"not found")
+
+        with self.workspace() as cwd:
+            with _LocalHTTPServer(responder) as site:
+                target_url = f"{site.base_url}/start"
+                scripts = [
+                    _tool_calls_script(
+                        [
+                            (
+                                "call_1",
+                                "web_fetch",
+                                {"url": target_url, "offset": 0, "max_chars": 300},
+                            )
+                        ]
+                    ),
+                    _tool_calls_script(
+                        [
+                            (
+                                "call_2",
+                                "web_fetch",
+                                {"url": target_url, "offset": 300, "max_chars": 5000},
+                            )
+                        ]
+                    ),
+                    _text_script("Done."),
+                ]
+                with self.fake_server(scripts) as server:
+                    result = self.run_cli(
+                        ["-p", "fetch article"],
+                        cwd=cwd,
+                        server=server,
+                        env={"PA_WEB_ALLOW_PRIVATE": "1"},
+                    )
+                    requests = list(server.requests)
+                expected_final_url = f"{site.base_url}/article"
+        self.expect_equal("exit code", result.returncode, 0)
+        self.expect_equal("request count", len(requests), 3)
+        call_1, obs_1 = _tool_exchange(_request_messages(requests, 1), "call_1")
+        call_2, obs_2 = _tool_exchange(_request_messages(requests, 2), "call_2")
+        self.expect(call_1 is not None, "request 2: missing call_1")
+        self.expect(call_2 is not None, "request 3: missing call_2")
+        content_1 = obs_1.get("content") or ""
+        content_2 = obs_2.get("content") or ""
+        self.note("final_url", expected_final_url)
+        self.note("encoding", "gb18030")
+        self.expect_in(f"final_url: {expected_final_url}", content_1, "fetch 1 redirect")
+        self.expect_in("encoding: gb18030", content_1, "fetch 1 GBK encoding")
+        self.expect_in("title: 中文测试标题", content_1, "fetch 1 GBK title")
+        self.expect_in("offset: 0", content_1, "fetch 1 offset")
+        self.expect_in("returned_chars: 300", content_1, "fetch 1 returned_chars")
+        self.expect_in("has_more: true", content_1, "fetch 1 has_more")
+        self.expect_in("next_offset: 300", content_1, "fetch 1 next_offset")
+        self.expect_in("```python\ndef greet(name):\n    if name:\n", content_1, "fetch 1 indent")
+        self.expect_in('        return f"Hello, {name}"', content_1, "fetch 1 nested indent")
+        self.expect_in("offset: 300", content_2, "fetch 2 offset")
+        self.expect_in("has_more: false", content_2, "fetch 2 has_more")
+        self.expect_in("END-OF-GBK-ARTICLE", content_2, "fetch 2 continuation tail")
+        self.expect(
+            "END-OF-GBK-ARTICLE" not in content_1,
+            "fetch 1 unexpectedly contained end marker",
+        )
+        total_line = next(
+            (line for line in content_1.splitlines() if line.startswith("total_chars: ")), ""
+        )
+        total_chars = int(total_line.split(": ", 1)[1]) if total_line else 0
+        self.expect(total_chars > 1000, f"expected total_chars > 1000, got {total_chars}")
+        self.expect_in("Done.", result.output, "stdout")
+
+    def check_web_ssrf(self) -> None:
+        def victim_responder(_req: RecordedHTTPRequest) -> HTTPResponseSpec:
+            return HTTPResponseSpec(status=200, body=b"SECRET-DATA")
+
+        with self.workspace() as cwd:
+            with _LocalHTTPServer(victim_responder) as victim:
+                targets = [
+                    ("call_1", "web_fetch", {"url": f"http://127.0.0.1:{victim.port}/secret"}),
+                    (
+                        "call_2",
+                        "web_fetch",
+                        {"url": f"http://[::ffff:127.0.0.1]:{victim.port}/secret"},
+                    ),
+                    (
+                        "call_3",
+                        "web_fetch",
+                        {"url": "http://169.254.169.254/latest/meta-data/"},
+                    ),
+                    ("call_4", "web_fetch", {"url": "file:///etc/passwd"}),
+                ]
+                scripts = [_tool_calls_script(targets), _text_script("Done.")]
+                with self.fake_server(scripts) as server:
+                    result = self.run_cli(["-p", "ssrf check"], cwd=cwd, server=server)
+                    requests = list(server.requests)
+                victim_hits = victim.hits
+        self.expect_equal("exit code", result.returncode, 0)
+        self.expect_equal("request count", len(requests), 2)
+        self.expect_equal("victim hits", victim_hits, 0)
+        messages = _request_messages(requests, 1)
+        for call_id, _name, args in targets:
+            call, obs = _tool_exchange(messages, call_id)
+            self.expect(call is not None, f"request 2: missing {call_id}")
+            obs_text = obs.get("content") or ""
+            self.expect_in("Blocked", obs_text, f"{args['url']} observation")
+            self.expect("SECRET-DATA" not in obs_text, f"{args['url']} leaked victim body")
+        self.note("blocked_targets", str(len(targets)))
+        self.note("victim_hits", str(victim_hits))
+        self.expect_in("Done.", result.output, "stdout")
+
+    def check_web_bounds(self) -> None:
+        bomb = gzip.compress(b"\x00" * (12 * 1024 * 1024))
+
+        def responder(_req: RecordedHTTPRequest) -> HTTPResponseSpec:
+            return HTTPResponseSpec(
+                status=200,
+                headers={
+                    "Content-Type": "text/plain; charset=utf-8",
+                    "Content-Encoding": "gzip",
+                },
+                body=bomb,
+            )
+
+        with self.workspace() as cwd:
+            with _LocalHTTPServer(responder) as site:
+                scripts = _tool_call_scripts("web_fetch", {"url": f"{site.base_url}/bomb"})
+                with self.fake_server(scripts) as server:
+                    result = self.run_cli(
+                        ["-p", "fetch gzip bomb"],
+                        cwd=cwd,
+                        server=server,
+                        env={"PA_WEB_ALLOW_PRIVATE": "1"},
+                    )
+                    requests = list(server.requests)
+        self.expect_equal("exit code", result.returncode, 0)
+        self.expect_equal("request count", len(requests), 2)
+        call_1, obs_1 = _tool_exchange(_request_messages(requests, 1), "call_1")
+        self.expect(call_1 is not None, "request 2: missing call_1")
+        obs_text = obs_1.get("content") or ""
+        self.note("compressed_bytes", str(len(bomb)))
+        self.note("observation", obs_text.splitlines()[0] if obs_text else "")
+        self.expect_in("5242880", obs_text, "5 MiB cap enforcement")
+        self.expect_in("Done.", result.output, "stdout")
+
+    def check_web_offline(self) -> None:
+        online_tools = ["bash", "pwsh", "read", "write", "edit", "web_search", "web_fetch"]
+        offline_tools = ["bash", "pwsh", "read", "write", "edit"]
+
+        with self.workspace() as cwd:
+            with self.fake_server([_text_script("Offline CLI")]) as server:
+                offline_result = self.run_cli(
+                    ["--offline", "-p", "offline"], cwd=cwd, server=server
+                )
+                offline_requests = list(server.requests)
+        self.expect_equal("offline exit code", offline_result.returncode, 0)
+        self.expect_equal("offline request count", len(offline_requests), 1)
+        req0 = offline_requests[0] if offline_requests else {}
+        self.expect_equal("offline tools", _tool_names(req0), offline_tools)
+        offline_sys = (_request_messages(offline_requests, 0)[0]).get("content") or ""
+        self.expect_in("You have five tools:", offline_sys, "offline system prompt")
+        self.expect_in("Web access is currently disabled", offline_sys, "offline prompt notice")
+        self.expect_in("Offline CLI", offline_result.output, "offline stdout")
+
+        with self.workspace() as cwd:
+            scripts = [
+                _text_script("Online 1"),
+                _text_script("Offline 2"),
+                _text_script("Online 3"),
+            ]
+            with self.fake_server(scripts) as server:
+                with self.launch_cli([], cwd=cwd, server=server, terminal=True) as process:
+                    process.read_until("Type /help for commands.", self._timeout)
+                    process.send("turn1\n")
+                    process.read_until("Online 1", self._timeout)
+                    process.read_until("[tokens]", self._timeout)
+                    process.send("/web off\n")
+                    process.read_until("Web access:", self._timeout)
+                    process.read_until("off", self._timeout)
+                    process.send("turn2\n")
+                    process.read_until("Offline 2", self._timeout)
+                    process.read_until("[tokens]", self._timeout)
+                    process.send("/web on\n")
+                    process.read_until("Web access:", self._timeout)
+                    process.read_until("on (ddg)", self._timeout)
+                    process.send("turn3\n")
+                    process.read_until("Online 3", self._timeout)
+                    process.read_until("[tokens]", self._timeout)
+                    process.send("/exit\n")
+                    process.read_all(self._timeout)
+                    returncode = process.wait(self._timeout)
+                repl_requests = list(server.requests)
+        self.expect_equal("repl exit code", returncode, 0)
+        self.expect_equal("repl request count", len(repl_requests), 3)
+        req_online_1, req_offline_2, req_online_3 = repl_requests
+        self.expect_equal("turn 1 tools", _tool_names(req_online_1), online_tools)
+        self.expect_equal("turn 2 tools", _tool_names(req_offline_2), offline_tools)
+        self.expect_equal("turn 3 tools", _tool_names(req_online_3), online_tools)
+        sys_1 = (_request_messages(repl_requests, 0)[0]).get("content") or ""
+        sys_2 = (_request_messages(repl_requests, 1)[0]).get("content") or ""
+        sys_3 = (_request_messages(repl_requests, 2)[0]).get("content") or ""
+        self.expect_in("You have seven tools:", sys_1, "turn 1 system prompt")
+        self.expect_in("You have five tools:", sys_2, "turn 2 system prompt")
+        self.expect_in("Web access is currently disabled", sys_2, "turn 2 disabled notice")
+        self.expect_in("You have seven tools:", sys_3, "turn 3 restored system prompt")
+        self.expect(
+            "Web access is currently disabled" not in sys_3,
+            "turn 3 system prompt still claimed web access disabled",
+        )
+        self.note("repl_transitions", "7 -> 5 -> 7 tools")
+
 
 CHECKS: tuple[Check, ...] = (
     Check("api-request", 1, "Correct API request", VerificationSession.check_api_request),
@@ -679,6 +1021,36 @@ CHECKS: tuple[Check, ...] = (
         10,
         "File tools stay inside the workspace",
         VerificationSession.check_workspace_boundary,
+    ),
+    Check(
+        "web-search",
+        11,
+        "Web search parses DDG results and flags anti-bot challenges",
+        VerificationSession.check_web_search,
+    ),
+    Check(
+        "web-fetch",
+        12,
+        "Web fetch follows redirects, decodes GBK, converts code blocks, and pages",
+        VerificationSession.check_web_fetch,
+    ),
+    Check(
+        "web-ssrf",
+        13,
+        "Web fetch blocks private, loopback, metadata, and non-HTTP URLs",
+        VerificationSession.check_web_ssrf,
+    ),
+    Check(
+        "web-bounds",
+        14,
+        "Web fetch bounds decompressed responses at 5 MiB",
+        VerificationSession.check_web_bounds,
+    ),
+    Check(
+        "web-offline",
+        15,
+        "Offline mode and /web commands synchronize tools and system prompt",
+        VerificationSession.check_web_offline,
     ),
 )
 
@@ -729,29 +1101,136 @@ def _tool_scripts(command: str) -> list[list[SSEEvent]]:
     return _tool_call_scripts("bash", {"command": command})
 
 
-def _tool_call_scripts(name: str, arguments: dict[str, object]) -> list[list[SSEEvent]]:
-    raw_arguments = json.dumps(arguments)
-    first: list[SSEEvent] = [
-        (
-            0.0,
-            chunk(
-                delta={
-                    "tool_calls": [
-                        {
-                            "index": 0,
-                            "id": "call_1",
-                            "type": "function",
-                            "function": {"name": name, "arguments": raw_arguments},
-                        }
-                    ]
-                }
-            ),
-        ),
+def _tool_calls_script(
+    calls: Sequence[tuple[str, str, dict[str, object]]],
+) -> list[SSEEvent]:
+    tool_calls = [
+        {
+            "index": index,
+            "id": call_id,
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(arguments)},
+        }
+        for index, (call_id, name, arguments) in enumerate(calls)
+    ]
+    return [
+        (0.0, chunk(delta={"tool_calls": tool_calls})),
         (0.0, chunk(delta={}, finish_reason="tool_calls")),
         (0.0, chunk(usage={"prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15})),
         (0.0, DONE),
     ]
-    return [first, _text_script("Done.")]
+
+
+def _tool_call_scripts(name: str, arguments: dict[str, object]) -> list[list[SSEEvent]]:
+    return [_tool_calls_script([("call_1", name, arguments)]), _text_script("Done.")]
+
+
+def _tool_names(request: Mapping[str, Any]) -> list[str]:
+    tools = request.get("tools") or []
+    return [
+        (tool.get("function") or {}).get("name", "") for tool in tools if isinstance(tool, dict)
+    ]
+
+
+@dataclass(frozen=True)
+class RecordedHTTPRequest:
+    method: str
+    path: str
+    headers: dict[str, str]
+    body: bytes
+
+
+@dataclass(frozen=True)
+class HTTPResponseSpec:
+    status: int = 200
+    headers: Mapping[str, str] | None = None
+    body: bytes = b""
+
+
+class _LocalHTTPHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+        self.server.owner._handle(self, "GET")  # type: ignore[attr-defined]
+
+    def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+        self.server.owner._handle(self, "POST")  # type: ignore[attr-defined]
+
+    def do_HEAD(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+        self.server.owner._handle(self, "HEAD")  # type: ignore[attr-defined]
+
+    def log_message(self, format: str, *args: Any) -> None:
+        pass
+
+
+class _LocalHTTPServer:
+    """Minimal local HTTP server on 127.0.0.1 for hermetic web acceptance checks."""
+
+    def __init__(self, responder: Callable[[RecordedHTTPRequest], HTTPResponseSpec]) -> None:
+        self._responder = responder
+        self.requests: list[RecordedHTTPRequest] = []
+        self._lock = threading.Lock()
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), _LocalHTTPHandler)
+        self._server.owner = self  # type: ignore[attr-defined]
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+
+    @property
+    def port(self) -> int:
+        return int(self._server.server_address[1])
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    @property
+    def hits(self) -> int:
+        with self._lock:
+            return len(self.requests)
+
+    def start(self) -> _LocalHTTPServer:
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=5)
+
+    def __enter__(self) -> _LocalHTTPServer:
+        return self.start()
+
+    def __exit__(self, *_exc: object) -> None:
+        self.stop()
+
+    def _handle(self, handler: BaseHTTPRequestHandler, method: str) -> None:
+        length = int(handler.headers.get("Content-Length", "0") or "0")
+        body = handler.rfile.read(length) if length > 0 else b""
+        req = RecordedHTTPRequest(
+            method=method,
+            path=handler.path,
+            headers={k.lower(): v for k, v in handler.headers.items()},
+            body=body,
+        )
+        with self._lock:
+            self.requests.append(req)
+        spec = self._responder(req)
+        handler.send_response(spec.status)
+        headers = spec.headers or {}
+        lower_keys = {k.lower() for k in headers}
+        for key, value in headers.items():
+            handler.send_header(key, value)
+        if "content-length" not in lower_keys:
+            handler.send_header("Content-Length", str(len(spec.body)))
+        if "connection" not in lower_keys:
+            handler.send_header("Connection", "close")
+        handler.end_headers()
+        if method != "HEAD" and spec.body:
+            try:
+                handler.wfile.write(spec.body)
+                handler.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+        handler.close_connection = True
 
 
 def _request_messages(requests: Sequence[dict[str, Any]], index: int) -> list[dict[str, Any]]:

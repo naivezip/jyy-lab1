@@ -20,6 +20,11 @@ VERIFY_IDS = [
     "write-tool",
     "edit-tool",
     "workspace-boundary",
+    "web-search",
+    "web-fetch",
+    "web-ssrf",
+    "web-bounds",
+    "web-offline",
 ]
 PROXY_VARIABLES = (
     "HTTP_PROXY",
@@ -42,11 +47,18 @@ def verify_environment() -> dict[str, str]:
     return env
 
 
-def run_verify(*args: str, timeout: float = 180.0) -> subprocess.CompletedProcess[str]:
+def run_verify(
+    *args: str,
+    timeout: float = 180.0,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    env = verify_environment()
+    if extra_env:
+        env.update(extra_env)
     return subprocess.run(
         [sys.executable, "-m", "personal_agent.verify", *args],
         cwd=ROOT,
-        env=verify_environment(),
+        env=env,
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -71,16 +83,40 @@ def test_list_json_is_machine_readable() -> None:
     assert [check["id"] for check in data["checks"]] == VERIFY_IDS
 
 
-def test_full_run_json_reports_ten_passes() -> None:
+def test_full_run_json_reports_fifteen_passes() -> None:
+    """Running `pa-verify --json` executes all 15 acceptance checks and passes."""
     result = run_verify("--json")
 
     assert result.returncode == 0, result.stderr
     data = json.loads(result.stdout)
     assert data["schema"] == 1
     assert data["ok"] is True
+    assert len(data["checks"]) == 15
     assert [check["id"] for check in data["checks"]] == VERIFY_IDS
     assert all(check["status"] == "pass" for check in data["checks"])
     assert all(check["evidence"] for check in data["checks"])
+
+
+def test_resets_web_environment_overrides() -> None:
+    """Checks reset caller web overrides so `api-request` and `web-ssrf` stay hermetic."""
+    result = run_verify(
+        "--only",
+        "api-request,web-ssrf",
+        "--json",
+        extra_env={
+            "PA_WEB": "0",
+            "PA_WEB_ALLOW_PRIVATE": "1",
+            "PA_WEB_TRUST_ENV": "1",
+            "PA_WEB_PROXY": "http://127.0.0.1:9",
+            "PA_WEB_SEARCH_PROVIDER": "searxng",
+        },
+    )
+
+    assert result.returncode == 0, result.stderr
+    data = json.loads(result.stdout)
+    assert data["ok"] is True
+    assert [check["id"] for check in data["checks"]] == ["api-request", "web-ssrf"]
+    assert all(check["status"] == "pass" for check in data["checks"])
 
 
 def test_only_selects_one_check() -> None:
@@ -120,12 +156,14 @@ def test_short_timeout_fails_one_check() -> None:
     assert data["checks"][0]["failure"]
 
 
-def test_short_timeout_still_reports_all_ten() -> None:
+def test_short_timeout_still_reports_all_fifteen() -> None:
+    """A very short timeout fails and still emits all 15 check results."""
     result = run_verify("--timeout", "0.001", "--json")
 
     assert result.returncode == 1
     data = json.loads(result.stdout)
     assert data["ok"] is False
+    assert len(data["checks"]) == 15
     assert [check["id"] for check in data["checks"]] == VERIFY_IDS
     assert all(check["status"] == "fail" for check in data["checks"])
 
