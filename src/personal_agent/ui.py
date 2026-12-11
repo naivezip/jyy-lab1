@@ -14,7 +14,7 @@ from . import __version__
 from .agent import ToolEnd, ToolStart
 from .config import Config
 from .llm import StepEnd, Usage
-from .tools import TOOL_SPECS
+from .tools import get_tool_specs
 
 _WIN_STD_OUTPUT_HANDLE = -11
 _WIN_STD_ERROR_HANDLE = -12
@@ -277,10 +277,15 @@ def format_banner(config: Config, cwd: str, theme: Theme) -> str:
     rule_len = max(6, width - len(title) - 4)
     tool_names = [
         str((spec.get("function") or {}).get("name", ""))
-        for spec in TOOL_SPECS
+        for spec in get_tool_specs(config.web_enabled)
         if isinstance(spec, dict)
     ]
     tools_text = f" {sym.dot} ".join(name for name in tool_names if name)
+    web_state = (
+        theme.green(f"on ({config.web_search_provider})")
+        if config.web_enabled
+        else theme.yellow("off")
+    )
 
     top = (
         f"{theme.muted(f'{sym.top_left}{sym.horiz} ')}"
@@ -298,6 +303,7 @@ def format_banner(config: Config, cwd: str, theme: Theme) -> str:
         top,
         row("model", theme.bold(config.model)),
         row("workspace", cwd),
+        row("web", web_state),
         row("tools", theme.dim(tools_text)),
         bottom,
         f"{theme.muted('Type /help for commands.')}{theme.dim(hint_tail)}",
@@ -313,6 +319,7 @@ def format_help(theme: Theme) -> str:
         ("/status", "show model, workspace, and token totals"),
         ("/model [NAME]", "show or switch the active model"),
         ("/reasoning [on|off]", "toggle reasoning display"),
+        ("/web [on|off]", "toggle web search and fetch"),
         ("/clear", "clear the screen"),
         ("/exit", "leave (Ctrl-D also works)"),
     )
@@ -341,12 +348,18 @@ def format_status(
     bar = theme.muted(sym.vert)
     messages = max(0, history_len - 1)
     reasoning_state = theme.green("on") if show_reasoning else theme.yellow("off")
+    web_state = (
+        theme.green(f"on ({config.web_search_provider})")
+        if config.web_enabled
+        else theme.yellow("off")
+    )
     total_tokens = stats.usage.input_tokens + stats.usage.output_tokens
     rows = [
         ("model", theme.bold(config.model)),
         ("workspace", cwd),
         ("base_url", theme.dim(config.base_url)),
         ("max_steps", str(config.max_steps)),
+        ("web", web_state),
         ("reasoning", reasoning_state),
         ("turns", f"{stats.turns} ({messages} messages)"),
         (
@@ -406,6 +419,14 @@ def _format_tool_target(event: ToolStart) -> tuple[str, str]:
             line_count = content.count("\n") + (0 if content.endswith("\n") or not content else 1)
             return event.name, f"{path} ({line_count} lines)"
         return event.name, path
+    if event.name == "web_search":
+        return event.name, str(args.get("query", ""))
+    if event.name == "web_fetch":
+        url = str(args.get("url", ""))
+        offset = args.get("offset")
+        if offset is not None:
+            return event.name, f"{url} (offset={offset})"
+        return event.name, url
     path = args.get("path")
     if path is not None:
         return event.name, str(path)
@@ -554,6 +575,8 @@ class Renderer:
                     self._write_locked(f"$ {event.arguments.get('command', '')}\n")
                 elif event.name == "pwsh":
                     self._write_locked(f"PS> {event.arguments.get('command', '')}\n")
+                elif event.name in {"web_search", "web_fetch"}:
+                    self._write_locked(f"{badge} {detail}\n" if detail else f"{badge}\n")
                 else:
                     path = event.arguments.get("path", "")
                     self._write_locked(f"{event.name} {path}\n")

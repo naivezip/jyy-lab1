@@ -16,7 +16,7 @@ from .llm import (
     TextDelta,
     stream_step,
 )
-from .tools import BashTool, EditTool, PwshTool, ReadTool, WriteTool
+from .tools import BashTool, EditTool, PwshTool, ReadTool, WebFetchTool, WebSearchTool, WriteTool
 
 
 @dataclass(frozen=True)
@@ -42,13 +42,29 @@ class Agent:
 
     def __init__(self, config: Config, cwd: str) -> None:
         self._config = config
-        self._tools = {
+        self._tools: dict[str, Any] = {
             "bash": BashTool(cwd),
             "pwsh": PwshTool(cwd),
             "read": ReadTool(cwd),
             "write": WriteTool(cwd),
             "edit": EditTool(cwd),
         }
+        if config.web_enabled:
+            self._tools["web_search"] = WebSearchTool(
+                provider=config.web_search_provider,
+                allow_private=config.web_allow_private,
+                proxy=config.web_proxy,
+                trust_env=config.web_trust_env,
+                tavily_api_key=config.tavily_api_key,
+                bocha_api_key=config.bocha_api_key,
+                searxng_url=config.searxng_url,
+                ddg_url=config.web_ddg_url,
+            )
+            self._tools["web_fetch"] = WebFetchTool(
+                allow_private=config.web_allow_private,
+                proxy=config.web_proxy,
+                trust_env=config.web_trust_env,
+            )
 
     def run(self, history: list[dict[str, Any]]) -> Iterator[AgentEvent]:
         """Run one turn, appending assistant and tool messages to history."""
@@ -103,6 +119,17 @@ class Agent:
             return
         tool = self._tools.get(name)
         if tool is None:
+            if name in {"web_search", "web_fetch"} and not self._config.web_enabled:
+                yield self._rejected(
+                    call_id,
+                    name,
+                    (
+                        f"Tool '{name}' is disabled (web access is off). "
+                        "Do not call web tools unless re-enabled."
+                    ),
+                    history,
+                )
+                return
             available = ", ".join(self._tools)
             yield self._rejected(
                 call_id,

@@ -32,6 +32,7 @@ SLASH_COMMANDS = (
     "/status",
     "/model",
     "/reasoning",
+    "/web",
     "/clear",
     "/exit",
     "/quit",
@@ -107,6 +108,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="override PA_MODEL for this run",
     )
     parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="disable web_search and web_fetch for this run",
+    )
+    parser.add_argument(
         "--version",
         action="version",
         version=f"pa {__version__}",
@@ -160,6 +166,17 @@ def run_turn(
     return True
 
 
+def _sync_system_prompt(history: list[dict[str, Any]], cwd: str, web_enabled: bool) -> None:
+    system_msg = {
+        "role": "system",
+        "content": build_system_prompt(cwd, web_enabled=web_enabled),
+    }
+    if history and history[0].get("role") == "system":
+        history[0] = system_msg
+    else:
+        history.insert(0, system_msg)
+
+
 def handle_command(line: str, state: ReplState) -> bool:
     """Execute one REPL slash command. Return False to exit the REPL."""
     command, _, argument = line.partition(" ")
@@ -170,6 +187,7 @@ def handle_command(line: str, state: ReplState) -> bool:
         print(format_help(theme))
     elif command == "/new":
         del state.history[1:]
+        _sync_system_prompt(state.history, state.cwd, state.config.web_enabled)
         state.stats.reset()
         print(theme.green("New conversation."))
     elif command == "/status":
@@ -202,6 +220,32 @@ def handle_command(line: str, state: ReplState) -> bool:
             return True
         label = theme.green("on") if state.renderer.show_reasoning else theme.yellow("off")
         print(f"Reasoning display: {label}.")
+    elif command == "/web":
+        if not arg:
+            label = (
+                theme.green(f"on ({state.config.web_search_provider})")
+                if state.config.web_enabled
+                else theme.yellow("off")
+            )
+            print(f"Web access: {label}.")
+        else:
+            lowered = arg.lower()
+            if lowered == "on":
+                enabled = True
+            elif lowered == "off":
+                enabled = False
+            else:
+                print(theme.yellow("Usage: /web [on|off]"))
+                return True
+            state.config = replace(state.config, web_enabled=enabled)
+            state.agent = Agent(state.config, state.cwd)
+            _sync_system_prompt(state.history, state.cwd, state.config.web_enabled)
+            label = (
+                theme.green(f"on ({state.config.web_search_provider})")
+                if state.config.web_enabled
+                else theme.yellow("off")
+            )
+            print(f"Web access: {label}.")
     elif command == "/clear":
         if theme.color:
             sys.stdout.write("\x1b[2J\x1b[H")
@@ -281,7 +325,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        config = load_config(args.model)
+        config = load_config(args.model, offline=args.offline)
     except ConfigError as exc:
         theme = _stderr_theme()
         print(f"{theme.bold_red('config error:')} {exc}", file=sys.stderr)
@@ -289,7 +333,9 @@ def main(argv: list[str] | None = None) -> int:
 
     cwd = str(Path.cwd())
     agent = Agent(config, cwd)
-    history: list[dict[str, Any]] = [{"role": "system", "content": build_system_prompt(cwd)}]
+    history: list[dict[str, Any]] = [
+        {"role": "system", "content": build_system_prompt(cwd, web_enabled=config.web_enabled)}
+    ]
 
     if args.prompt is not None:
         return 0 if run_turn(agent, history, args.prompt, Renderer()) else 1

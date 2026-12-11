@@ -98,8 +98,20 @@ def test_banner_preserves_acceptance_contract_in_color_and_plain() -> None:
         assert "pa 0.1.0" in banner
         assert "deepseek-flash" in banner
         assert long_cwd in banner
+        assert "on (ddg)" in banner
+        assert "web_search" in banner
+        assert "web_fetch" in banner
         assert "Type /help for commands." in banner
         assert banner.index(long_cwd) < banner.index("Type /help for commands.")
+
+    offline_banner = format_banner(
+        Config(api_key="k", model="deepseek-flash", web_enabled=False),
+        long_cwd,
+        Theme(color=False, unicode_ok=False),
+    )
+    assert "off" in offline_banner
+    assert "web_search" not in offline_banner
+    assert "web_fetch" not in offline_banner
 
 
 def test_plain_renderer_matches_contract() -> None:
@@ -110,6 +122,10 @@ def test_plain_renderer_matches_contract() -> None:
     renderer.reasoning("Plan it.")
     renderer.tool_start(ToolStart("c1", "read", {"path": "notes.txt", "start": 2, "end": 3}))
     renderer.tool_end(ToolEnd("c1", "read", "lines 2-3 of 3\n     2\tbeta", is_error=False))
+    renderer.tool_start(ToolStart("c2", "web_search", {"query": "python httpx"}))
+    renderer.tool_end(ToolEnd("c2", "web_search", "<<<UNTRUSTED_WEB_CONTENT", is_error=False))
+    renderer.tool_start(ToolStart("c3", "web_fetch", {"url": "https://example.com", "offset": 100}))
+    renderer.tool_end(ToolEnd("c3", "web_fetch", "<<<UNTRUSTED_WEB_CONTENT", is_error=False))
     renderer.text("Hello")
     renderer.text(" world")
     renderer.step_end(StepEnd(message={}, usage=Usage(10, 2), finish_reason="stop"))
@@ -119,6 +135,8 @@ def test_plain_renderer_matches_contract() -> None:
     assert "\x1b[" not in output
     assert "Plan it." in output
     assert "read notes.txt" in output
+    assert "web_search python httpx" in output
+    assert "web_fetch https://example.com (offset=100)" in output
     assert "[read: lines 2-3 of 3]" in output
     assert "Hello world" in output
     assert "[tokens] input=10 output=2" in output
@@ -202,11 +220,24 @@ def test_handle_command_supports_new_repl_commands(
     assert handle_command("/status", state) is True
     status_out = capsys.readouterr().out
     assert "deepseek-flash" in status_out
+    assert "on (ddg)" in status_out
     assert "input=15 output=4" in status_out
+
+    assert handle_command("/web", state) is True
+    assert "on (ddg)" in capsys.readouterr().out
+
+    assert handle_command("/web bogus", state) is True
+    assert "Usage: /web [on|off]" in capsys.readouterr().out
+
+    assert handle_command("/web off", state) is True
+    assert state.config.web_enabled is False
+    assert "off" in capsys.readouterr().out
+    assert "disabled" in state.history[0]["content"].lower()
 
     assert handle_command("/model deepseek-reasoner", state) is True
     assert "deepseek-reasoner" in capsys.readouterr().out
     assert state.config.model == "deepseek-reasoner"
+    assert state.config.web_enabled is False
 
     assert handle_command("/reasoning off", state) is True
     assert state.renderer.show_reasoning is False
@@ -219,7 +250,13 @@ def test_handle_command_supports_new_repl_commands(
     assert handle_command("/new", state) is True
     assert "New conversation." in capsys.readouterr().out
     assert len(state.history) == 1
+    assert "disabled" in state.history[0]["content"].lower()
     assert state.stats.turns == 0
+
+    assert handle_command("/web on", state) is True
+    assert state.config.web_enabled is True
+    assert "on (ddg)" in capsys.readouterr().out
+    assert "seven tools" in state.history[0]["content"].lower()
 
     assert handle_command("/clear", state) is True
     assert "pa 0.1.0" in capsys.readouterr().out
@@ -284,4 +321,6 @@ def test_format_help_and_status_plain_smoke(tmp_path: Path) -> None:
     )
     assert "Commands:" in help_text
     assert "/status" in help_text
+    assert "/web [on|off]" in help_text
+    assert "on (ddg)" in status_text
     assert "total=11" in status_text

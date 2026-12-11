@@ -119,6 +119,54 @@ def test_one_shot_streams_and_prints_usage() -> None:
     assert "[tokens] input=10 output=2" in result.stdout
     assert requests[0]["messages"][0]["role"] == "system"
     assert requests[0]["messages"][1] == {"role": "user", "content": "hi"}
+    assert [t["function"]["name"] for t in requests[0]["tools"]] == [
+        "bash",
+        "pwsh",
+        "read",
+        "write",
+        "edit",
+        "web_search",
+        "web_fetch",
+    ]
+
+
+def test_offline_flag_disables_web_tools_and_updates_system_prompt() -> None:
+    with FakeSSEServer([text_script("Offline CLI")]) as server:
+        result = run_cli(["--offline", "-p", "hi"], cli_environment(server))
+        requests = server.requests
+
+    assert result.returncode == 0
+    assert "Offline CLI" in result.stdout
+    assert [t["function"]["name"] for t in requests[0]["tools"]] == [
+        "bash",
+        "pwsh",
+        "read",
+        "write",
+        "edit",
+    ]
+    system_prompt = requests[0]["messages"][0]["content"].lower()
+    assert "disabled" in system_prompt
+    assert "five tools" in system_prompt
+
+
+def test_pa_web_zero_disables_web_tools_and_updates_system_prompt() -> None:
+    env = cli_environment()
+    env["PA_WEB"] = "0"
+    with FakeSSEServer([text_script("Env Offline")]) as server:
+        env["PA_BASE_URL"] = server.base_url
+        result = run_cli(["-p", "hi"], env)
+        requests = server.requests
+
+    assert result.returncode == 0
+    assert "Env Offline" in result.stdout
+    assert [t["function"]["name"] for t in requests[0]["tools"]] == [
+        "bash",
+        "pwsh",
+        "read",
+        "write",
+        "edit",
+    ]
+    assert "disabled" in requests[0]["messages"][0]["content"].lower()
 
 
 @pytest.mark.skipif(pty is None, reason="POSIX pty is not available on this platform")

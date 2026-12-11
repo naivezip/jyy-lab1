@@ -10,12 +10,13 @@ from personal_agent.llm import Notice, ReasoningDelta, StepEnd, TextDelta, strea
 from personal_agent.verify.fake_server import DONE, FakeSSEServer, chunk
 
 
-def make_config(server: FakeSSEServer) -> Config:
+def make_config(server: FakeSSEServer, *, web_enabled: bool = True) -> Config:
     return Config(
         api_key="test-key",
         model="deepseek-flash",
         base_url=server.base_url,
         max_steps=3,
+        web_enabled=web_enabled,
     )
 
 
@@ -66,7 +67,31 @@ def test_request_contract_and_incremental_streaming() -> None:
     assert request["reasoning_effort"] == "high"
     assert request["thinking"] == {"type": "enabled"}
     assert request["tools"][0]["function"]["name"] == "bash"
+    tool_names = [tool["function"]["name"] for tool in request["tools"]]
+    assert tool_names == ["bash", "pwsh", "read", "write", "edit", "web_search", "web_fetch"]
     assert request["messages"] == [{"role": "user", "content": "hi"}]
+
+
+def test_offline_config_omits_web_tools_from_request() -> None:
+    script = [
+        (0.0, chunk(delta={"content": "Offline ok"})),
+        (0.0, chunk(delta={}, finish_reason="stop")),
+        (0.0, chunk(usage={"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7})),
+        (0.0, DONE),
+    ]
+
+    with FakeSSEServer([script]) as server:
+        events = list(
+            stream_step(
+                make_config(server, web_enabled=False),
+                [{"role": "user", "content": "hi"}],
+            )
+        )
+        request = server.requests[0]
+
+    assert isinstance(events[-1], StepEnd)
+    tool_names = [tool["function"]["name"] for tool in request["tools"]]
+    assert tool_names == ["bash", "pwsh", "read", "write", "edit"]
 
 
 def test_tool_call_fragments_are_assembled() -> None:

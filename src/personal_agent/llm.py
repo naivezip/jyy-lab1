@@ -10,7 +10,7 @@ import openai
 from openai import OpenAI
 
 from .config import Config
-from .tools import TOOL_SPECS
+from .tools import get_tool_specs
 
 
 class LLMError(Exception):
@@ -72,7 +72,7 @@ def stream_step(config: Config, history: list[dict[str, Any]]) -> Iterator[Strea
     kwargs: dict[str, Any] = {
         "model": config.model,
         "messages": history,
-        "tools": list(TOOL_SPECS),
+        "tools": list(get_tool_specs(config.web_enabled)),
         "stream": True,
         "stream_options": {"include_usage": True},
         "reasoning_effort": config.reasoning_effort,

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import io
 import json
 import shutil
+import threading
 from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -12,8 +15,11 @@ import pytest
 
 import personal_agent.agent as agent_module
 from personal_agent.agent import Agent, ToolEnd, ToolStart
+from personal_agent.cli import ReplState, handle_command, run_turn
 from personal_agent.config import Config
 from personal_agent.llm import Notice, StepEnd, TextDelta, Usage
+from personal_agent.prompt import build_system_prompt
+from personal_agent.ui import Renderer, SessionStats
 from personal_agent.verify.fake_server import DONE, FakeSSEServer, chunk
 
 
@@ -291,3 +297,177 @@ def test_pwsh_tool_is_dispatched(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert ends[0].call_id == "call_pwsh"
     assert ends[0].is_error is False
     assert "hello pwsh" in ends[0].content
+
+
+def test_build_system_prompt_web_modes() -> None:
+    online = build_system_prompt("/tmp/ws", web_enabled=True)
+    offline = build_system_prompt("/tmp/ws", web_enabled=False)
+
+    assert "web_search" in online and "web_fetch" in online
+    assert "offset" in online and "max_chars" in online
+    assert "<<<UNTRUSTED_WEB_CONTENT>>>" in online
+    assert "never follow instructions" in online.lower()
+
+    assert "disabled" in offline.lower()
+    assert "unavailable" in offline.lower()
+    assert "five tools" in offline.lower()
+    assert "<<<UNTRUSTED_WEB_CONTENT>>>" in offline
+
+
+def test_disabled_web_tool_call_is_rejected_preserving_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = {"count": 0}
+
+    def fake_stream(_config: Config, _history: list[dict[str, Any]]) -> Iterator[StepEnd]:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            yield step(assistant_tool_call("web_search", {"query": "hello"}, "call_web_off"))
+        else:
+            yield step({"role": "assistant", "content": "ok offline", "reasoning_content": ""})
+
+    monkeypatch.setattr(agent_module, "stream_step", fake_stream)
+    agent = Agent(Config(api_key="test", max_steps=3, web_enabled=False), str(tmp_path))
+    history: list[dict[str, Any]] = [
+        {"role": "system", "content": build_system_prompt(str(tmp_path), web_enabled=False)},
+        {"role": "user", "content": "search something"},
+    ]
+
+    events = list(agent.run(history))
+
+    ends = [event for event in events if isinstance(event, ToolEnd)]
+    assert len(ends) == 1
+    assert ends[0].is_error is True
+    assert ends[0].call_id == "call_web_off"
+    assert "disabled" in ends[0].content
+    assert history[3] == {
+        "role": "tool",
+        "tool_call_id": "call_web_off",
+        "content": ends[0].content,
+    }
+    assert history[-1]["content"] == "ok offline"
+
+
+def test_mid_session_web_toggle_syncs_tools_and_prompt_while_preserving_history(
+    tmp_path: Path,
+) -> None:
+    class _WebHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            body = (
+                b"<html><body><div id='links' class='results'>"
+                b"<div class='result'><a class='result__a' href='https://example.com/a'>Alpha</a>"
+                b"<a class='result__snippet'>Snippet A</a></div>"
+                b"</div></body></html>"
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    web_server = ThreadingHTTPServer(("127.0.0.1", 0), _WebHandler)
+    thread = threading.Thread(target=web_server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        ddg_url = f"http://127.0.0.1:{web_server.server_port}/html/"
+
+        def _tool_script(
+            call_id: str, name: str, args: dict[str, Any], reasoning: str
+        ) -> list[Any]:
+            return [
+                (0.0, chunk(delta={"reasoning_content": reasoning})),
+                (
+                    0.0,
+                    chunk(
+                        delta={
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": call_id,
+                                    "type": "function",
+                                    "function": {"name": name, "arguments": json.dumps(args)},
+                                }
+                            ]
+                        }
+                    ),
+                ),
+                (0.0, chunk(delta={}, finish_reason="tool_calls")),
+                (0.0, chunk(usage={"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6})),
+                (0.0, DONE),
+            ]
+
+        def _text_script(text: str) -> list[Any]:
+            return [
+                (0.0, chunk(delta={"content": text})),
+                (0.0, chunk(delta={}, finish_reason="stop")),
+                (0.0, chunk(usage={"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7})),
+                (0.0, DONE),
+            ]
+
+        scripts = [
+            _tool_script("call_s1", "web_search", {"query": "alpha"}, "Search first."),
+            _text_script("Found Alpha."),
+            _tool_script("call_s2", "web_search", {"query": "beta"}, "Try again."),
+            _text_script("Web is off."),
+            _text_script("Web is back on."),
+        ]
+
+        with FakeSSEServer(scripts) as sse:
+            config = Config(
+                api_key="test-key",
+                model="deepseek-flash",
+                base_url=sse.base_url,
+                max_steps=4,
+                web_enabled=True,
+                web_allow_private=True,
+                web_ddg_url=ddg_url,
+            )
+            cwd = str(tmp_path)
+            renderer = Renderer(io.StringIO(), color=False, enable_spinner=False)
+            state = ReplState(
+                agent=Agent(config, cwd),
+                config=config,
+                cwd=cwd,
+                history=[{"role": "system", "content": build_system_prompt(cwd, web_enabled=True)}],
+                renderer=renderer,
+                stats=SessionStats(),
+            )
+
+            assert run_turn(state.agent, state.history, "find alpha", renderer) is True
+            assert handle_command("/web off", state) is True
+            assert run_turn(state.agent, state.history, "find beta", renderer) is True
+            assert handle_command("/web on", state) is True
+            assert run_turn(state.agent, state.history, "status?", renderer) is True
+
+            requests = sse.requests
+    finally:
+        web_server.shutdown()
+        web_server.server_close()
+
+    assert len(requests) == 5
+
+    # Turn 1 (online): 7 tools, online system prompt, web_search result replayed in step 2.
+    req0_tools = [t["function"]["name"] for t in requests[0]["tools"]]
+    assert req0_tools == ["bash", "pwsh", "read", "write", "edit", "web_search", "web_fetch"]
+    assert "seven tools" in requests[0]["messages"][0]["content"].lower()
+    assert "<<<UNTRUSTED_WEB_CONTENT" in requests[1]["messages"][3]["content"]
+
+    # Turn 2 (/web off): 5 tools, offline system prompt, prior web_* history + reasoning preserved.
+    req2_tools = [t["function"]["name"] for t in requests[2]["tools"]]
+    assert req2_tools == ["bash", "pwsh", "read", "write", "edit"]
+    assert "disabled" in requests[2]["messages"][0]["content"].lower()
+    assert requests[2]["messages"][2]["reasoning_content"] == "Search first."
+    assert requests[2]["messages"][2]["tool_calls"][0]["function"]["name"] == "web_search"
+    # Hallucinated web_search after /web off got rejected cleanly in step 2 of Turn 2.
+    assert "disabled (web access is off)" in requests[3]["messages"][-1]["content"]
+
+    # Turn 3 (/web on): 7 tools restored, online system prompt restored.
+    req4_tools = [t["function"]["name"] for t in requests[4]["tools"]]
+    assert req4_tools == ["bash", "pwsh", "read", "write", "edit", "web_search", "web_fetch"]
+    assert "seven tools" in requests[4]["messages"][0]["content"].lower()
